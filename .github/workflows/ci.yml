@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t meterline:ci .
-      - run: docker image ls meterline:ci --format 'image size {{.Size}}'
+      - run: docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E '^(meterline:ci|node:24-alpine) '
       - name: Runs as non-root and answers /healthz
         run: |
           test "$(docker run --rm meterline:ci whoami)" = node
