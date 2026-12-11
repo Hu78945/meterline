@@ -1,0 +1,26 @@
+{
+  "name": "meterline",
+  "version": "0.1.0",
+  "description": "Metered, OpenAI-compatible LLM gateway: hashed API keys, per-plan model routing with fallback, exact token metering in SQLite, quotas and usage alerts, rate limits and abuse blocking, Stripe webhooks and meter events.",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "bench": "npm run build && node scripts/bench.mjs",
+    "start": "node dist/src/main.js"
+  },
+  "type": "module",
+  "dependencies": {
+    "stripe": "^23.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "MIT",
+  "private": true
+}
