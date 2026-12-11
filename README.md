@@ -23,7 +23,7 @@ There is no web framework: `node:http`, `node:sqlite`, `fetch`, and the official
 | Gateway overhead, 32 concurrent clients | **5,687 req/s**; p50 **4.61 ms** vs 1.38 ms direct (**+3.23 ms**), p95 9.40 ms vs 2.94 ms (**+6.46 ms**) |
 | Gateway overhead, 1 client | p50 4.50 ms vs 1.92 ms direct (**+2.58 ms**), p95 +3.39 ms |
 | SQLite cost inside that (key lookup + reserve + settle, two write transactions, WAL file) | **~49 µs per request** |
-| Tests | **34 passed** (Vitest, about 1 s, no Docker, no network) |
+| Tests | **34 passed** (Vitest, about 1 s, no Docker, no network), on Node 22 and 24 in CI |
 
 Benchmark conditions: Apple M3 Pro (11 cores, 18 GB), macOS 26.6, Node 24.18.1. The fake provider, the gateway and the load generator run as three separate processes on loopback; requests are non-streaming with a 19-character prompt and `max_tokens: 16`, after a 2,000-request warm-up. The fake provider answers instantly, so these numbers are the gateway's own cost; real providers take hundreds of milliseconds, which dwarfs it. Most of the added latency is the second HTTP hop (the gateway's `fetch` to the provider) and JSON handling, not SQLite.
 
@@ -119,7 +119,7 @@ docker run -d --name meterline --restart unless-stopped \
   -p 127.0.0.1:8080:8080 -v meterline-data:/data --env-file .env meterline
 ```
 
-The image is `node:24-alpine`, runs as the unprivileged `node` user, holds only production dependencies (`stripe`; SQLite is built into Node), and has a `HEALTHCHECK` on `/healthz`. The database lives on the `/data` volume.
+The image is a two-stage build on `node:24-alpine` (274 MB as `docker image ls` reports it in CI; the one runtime dependency, `stripe`, is 22 MB of that, SQLite is built into Node). It runs as the unprivileged `node` user and has a `HEALTHCHECK` on `/healthz`. The database lives on the `/data` volume.
 
 In front of it, either:
 
