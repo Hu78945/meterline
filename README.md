@@ -23,7 +23,7 @@ There is no web framework: `node:http`, `node:sqlite`, `fetch`, and the official
 | Gateway overhead, 32 concurrent clients | **5,687 req/s**; p50 **4.61 ms** vs 1.38 ms direct (**+3.23 ms**), p95 9.40 ms vs 2.94 ms (**+6.46 ms**) |
 | Gateway overhead, 1 client | p50 4.50 ms vs 1.92 ms direct (**+2.58 ms**), p95 +3.39 ms |
 | SQLite cost inside that (key lookup + reserve + settle, two write transactions, WAL file) | **~49 µs per request** |
-| Tests | **44 passed** (Vitest, about 1 s, no Docker, no network), on Node 22 and 24 in CI |
+| Tests | **48 passed** (Vitest, about 1 s, no Docker, no network), on Node 22 and 24 in CI |
 
 Benchmark conditions: Apple M3 Pro (11 cores, 18 GB), macOS 26.6, Node 24.18.1. The fake provider, the gateway and the load generator run as three separate processes on loopback; requests are non-streaming with a 19-character prompt and `max_tokens: 16`, after a 2,000-request warm-up. The fake provider answers instantly, so these numbers are the gateway's own cost; real providers take hundreds of milliseconds, which dwarfs it. Most of the added latency is the second HTTP hop (the gateway's `fetch` to the provider) and JSON handling, not SQLite.
 
@@ -60,6 +60,8 @@ See `.env.example` for every setting. Any OpenAI SDK works by setting its base U
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible. `model` is a public name (`chat-small`, `chat-large`) that the plan maps to upstream models. `stream: true` is passed through as server-sent events. Optional `Idempotency-Key` header |
 | `GET /v1/usage` | This month's quota, tokens used, tokens reserved by in-flight requests, and the alerts raised |
+| `GET /v1/usage/breakdown?period=YYYY-MM` | One month's requests and tokens by model and by day, with a projected month total for the current month |
+| `GET /usage` | A page where a customer sees their usage and asks a chat about it |
 | `POST /stripe/webhook` | Stripe events, verified against `STRIPE_WEBHOOK_SECRET` |
 | `GET /healthz` | Liveness, including a database read |
 
@@ -73,6 +75,18 @@ See `.env.example` for every setting. Any OpenAI SDK works by setting its base U
 | `422` | `Idempotency-Key` reused with a different body |
 | `429` | Rate limit, concurrency cap, or a temporary abuse block; always with `Retry-After` |
 | `502` / `504` | Every provider failed / timed out. Nothing is billed |
+
+## Ask about your usage
+
+`npm run demo` starts the gateway with made-up usage and prints a demo key for http://localhost:8080/usage. The page shows the month's usage beside a chat that answers questions such as "Will I run out of tokens this month?".
+
+The chat is [AI Connect](https://github.com/tensorpass/aiconnect), TensorPass's open source SDK. It answers on the visitor's own AI account, so meterline pays for no inference. The model gets two read-only tools, `get_usage` and `get_breakdown`, which call the endpoints above with the customer's key.
+
+- **The API key stays in the page's memory.** The model reads the tools' results and never the key, and the key is not written to browser storage.
+- **The chat script is pinned** to one version and its SHA-384 hash, and the page's Content-Security-Policy runs no other script, because a script on that page could read the key.
+- **The gateway does the arithmetic.** Totals and the projection come from SQL and the server, so the model only has to quote them.
+- **Free answers are off.** AI Connect can answer visitors without an account through free models that may train on what they receive, which is wrong for account data.
+- **Each page load starts a new conversation**, so one account's answers never show under the next account's key.
 
 ## Request path
 
@@ -139,6 +153,7 @@ Streams pass through Cloudflare's proxy, which closes a connection that sends no
 
 - **Not deployed.** I did not run it on a VM or behind Cloudflare; the section above is how I would do it, and the trusted-proxy logic is covered by unit tests only. CI builds the Docker image, checks it runs as `node`, and smoke-tests `/healthz` and a `401`.
 - **No real Stripe account was used.** Webhooks are tested with events signed by the `stripe` package's `generateTestHeaderString` and a test signing secret; meter-event reporting is tested by pointing the real `stripe` client at a local server that records the requests. Neither has run against Stripe's test mode itself, and there is no Checkout or customer portal flow: accounts are linked through the customer id or `metadata.account_id` on the subscription.
+- **The usage chat was tested with a scripted model**, in Chromium, and not yet with a real AI account. The projection assumes the same rate all month, so it is rough in the first days.
 - **No real model provider was used.** Every test and benchmark runs against a local fake OpenAI-compatible server. Tokens are only as exact as the provider's `usage` field.
 - **Limiter state is per process.** Token buckets, concurrency counts and abuse strikes live in memory, so they reset on restart and don't add up across instances. Several instances would need Redis or a Durable Object per key. Metering and quotas are in SQLite and are safe across processes on one host (`BEGIN IMMEDIATE`), but not across hosts; that needs Postgres.
 - **The quota reservation is an estimate for the prompt.** A prompt that tokenizes worse than 3 characters per token can push usage past the quota by the difference. What is billed is always the provider's count.
@@ -151,7 +166,7 @@ Streams pass through Cloudflare's proxy, which closes a connection that sends no
 ## Development
 
 ```bash
-npm test            # 44 Vitest tests: fake providers on loopback, in-memory SQLite
+npm test            # 48 Vitest tests: fake providers on loopback, in-memory SQLite
 npm run typecheck
 npm run bench       # build, then the overhead benchmark (args: requests concurrency)
 ```
@@ -159,6 +174,7 @@ npm run bench       # build, then the overhead benchmark (args: requests concurr
 | Test file | Covers |
 |---|---|
 | `test/metering.test.ts` | Exact totals for 1 and 200 parallel requests, idempotent retries and replay, key reuse with a different body, no billing on failure, streamed usage, quota cutoff with alerts, quota under concurrency, releasing the hold of a crashed request, the stream time limit |
+| `test/usage.test.ts` | Breakdown by model and day across fallbacks, one account never seeing another's, past months, and the usage page's script policy |
 | `test/routing.test.ts` | Fallback on 500, 429 and timeout, 502 vs 504, 400 passed through without fallback, streamed fallback, per-plan models, `max_tokens` and `max_completion_tokens` clamping, refused fields, tools counted in the reservation |
 | `test/limits.test.ts` | Token bucket and strike counter with a fake clock, `CF-Connecting-IP` trust, 401, 429 rate limit and concurrency cap, invalid-key IP block, burst key block |
 | `test/billing.test.ts` | Signature checks (wrong secret, tampered body, missing header, stale timestamp), plan upgrade unlocking models, duplicate events, out-of-order events, cancel vs same-second update, `past_due`, account linking via metadata, meter events sent once each |

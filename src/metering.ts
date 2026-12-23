@@ -101,3 +101,18 @@ export function alerts(db: DB, accountId: string, period: string) {
   return q(db, 'SELECT threshold, used, quota, created_at AS createdAt FROM usage_alerts WHERE account_id = ? AND period = ? ORDER BY threshold')
     .all(accountId, period);
 }
+
+export interface UsageRow { requests: number; prompt_tokens: number; completion_tokens: number; total_tokens: number }
+
+/**
+ * One month's finished requests, by upstream route and by UTC day.
+ * ponytail: sums the account's rows for the month on each call; add a daily totals table if months reach millions of rows.
+ */
+export function breakdown(db: DB, accountId: string, period: string) {
+  const sums = `COUNT(*) AS requests, SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens, SUM(total_tokens) AS total_tokens
+    FROM usage WHERE account_id = ? AND period = ? AND status = 'done'`;
+  return {
+    routes: q(db, `SELECT provider, model, ${sums} GROUP BY provider, model`).all(accountId, period) as unknown as (UsageRow & { provider: string; model: string })[],
+    days: q(db, `SELECT date(created_at / 1000, 'unixepoch') AS day, ${sums} GROUP BY day ORDER BY day`).all(accountId, period) as unknown as (UsageRow & { day: string })[],
+  };
+}

@@ -5,8 +5,9 @@ import { applyStripeEvent } from './billing.js';
 import type { Config, Plan } from './config.js';
 import { type DB, type KeyAccount, committedTokens, lookupKey, periodOf, sha256, usedTokens, q } from './db.js';
 import { Concurrency, StrikeCounter, TokenBuckets, clientIp, trustedProxyList, type Clock } from './limits.js';
-import { alerts, fail, reserve, settle } from './metering.js';
+import { type UsageRow, alerts, breakdown, fail, reserve, settle } from './metering.js';
 import { callUpstream } from './upstream.js';
+import { USAGE_PAGE, USAGE_PAGE_HEADERS } from './usagePage.js';
 
 const MAX_BODY = 1024 * 1024;
 
@@ -231,6 +232,40 @@ export function createGateway(db: DB, config: Config, now: Clock = Date.now): Se
     });
   }
 
+  /** The name customers ask for (`chat-small`), from the upstream route that answered. */
+  function publicModel(route: { provider: string; model: string }): string {
+    for (const plan of Object.values(config.plans)) {
+      for (const [name, routes] of Object.entries(plan.models)) {
+        if (routes.some((r) => r.provider === route.provider && r.model === route.model)) return name;
+      }
+    }
+    return route.model; // a route since removed from the config
+  }
+
+  function usageBreakdown(req: IncomingMessage, res: ServerResponse) {
+    const account = authenticate(req);
+    const t = now();
+    const current = periodOf(t);
+    const period = new URL(req.url!, 'http://localhost').searchParams.get('period') ?? current;
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) throw new HttpError(400, 'invalid_request', '`period` must be a month as YYYY-MM');
+    const { routes, days } = breakdown(db, account.accountId, period);
+    const models = new Map<string, UsageRow>();
+    for (const { provider, model, ...row } of routes) {
+      const name = publicModel({ provider, model });
+      const sum = models.get(name);
+      if (!sum) models.set(name, row);
+      else for (const k of Object.keys(sum) as (keyof UsageRow)[]) sum[k] += row[k];
+    }
+    const start = Date.parse(`${period}-01T00:00:00Z`);
+    const length = t - start + secondsToNextPeriod(t) * 1000;
+    send(res, 200, {
+      period,
+      ...(period === current ? { projected_tokens: Math.round((usedTokens(db, account.accountId, period) * length) / Math.max(t - start, 1)) } : {}),
+      by_model: [...models].map(([model, row]) => ({ model, ...row })).sort((x, y) => y.total_tokens - x.total_tokens),
+      by_day: days,
+    });
+  }
+
   async function stripeWebhook(req: IncomingMessage, res: ServerResponse) {
     if (!config.stripe.webhookSecret) throw new HttpError(503, 'not_configured', 'STRIPE_WEBHOOK_SECRET is not set');
     const raw = await readBody(req);
@@ -249,6 +284,8 @@ export function createGateway(db: DB, config: Config, now: Clock = Date.now): Se
       const path = (req.url ?? '/').split('?')[0];
       if (req.method === 'POST' && path === '/v1/chat/completions') return await chat(req, res);
       if (req.method === 'GET' && path === '/v1/usage') return usageReport(req, res);
+      if (req.method === 'GET' && path === '/v1/usage/breakdown') return usageBreakdown(req, res);
+      if (req.method === 'GET' && path === '/usage') return send(res, 200, USAGE_PAGE, USAGE_PAGE_HEADERS);
       if (req.method === 'POST' && path === '/stripe/webhook') return await stripeWebhook(req, res);
       if (req.method === 'GET' && path === '/healthz') {
         q(db, 'SELECT 1').get();
