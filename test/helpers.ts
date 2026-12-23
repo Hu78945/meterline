@@ -4,7 +4,7 @@ import { loadConfig, type Config } from '../src/config.js';
 import { createAccount, createApiKey, openDb, type DB } from '../src/db.js';
 import { createGateway } from '../src/gateway.js';
 
-export type FakeMode = 'ok' | 'fail500' | 'rate429' | 'hang' | 'bad400';
+export type FakeMode = 'ok' | 'fail500' | 'rate429' | 'hang' | 'hangMidStream' | 'bad400';
 
 /**
  * Fake OpenAI-compatible provider. Usage is deterministic so tests can assert exact totals:
@@ -14,6 +14,7 @@ export class FakeProvider {
   mode: FakeMode = 'ok';
   delayMs = 0;
   calls = 0;
+  lastBody: Record<string, unknown> = {};
   private server: Server;
   url = '';
 
@@ -23,19 +24,21 @@ export class FakeProvider {
       let raw = '';
       for await (const c of req) raw += c;
       const body = JSON.parse(raw);
+      this.lastBody = body;
       if (this.delayMs) await new Promise((r) => setTimeout(r, this.delayMs));
       if (this.mode === 'hang') return; // never answers
       if (this.mode === 'fail500') return void res.writeHead(500).end('{"error":"boom"}');
       if (this.mode === 'rate429') return void res.writeHead(429).end('{"error":"slow down"}');
       if (this.mode === 'bad400') return void res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":{"message":"bad"}}');
       const prompt = body.messages.reduce((n: number, m: { content: string }) => n + m.content.length, 0);
-      const completion = Math.min(body.max_tokens ?? 7, 7);
+      const completion = Math.min(body.max_tokens ?? body.max_completion_tokens ?? 7, 7);
       const text = `hi from ${this.name}`;
       if (body.stream) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         for (const piece of [text.slice(0, 4), text.slice(4)]) {
           res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: piece } }] })}\n\n`);
         }
+        if (this.mode === 'hangMidStream') return; // some content, then silence
         if (body.stream_options?.include_usage) {
           res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion } })}\n\n`);
         }

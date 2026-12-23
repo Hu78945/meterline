@@ -41,6 +41,28 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
 /** Rough upper bound for a prompt's tokens before the provider counts them exactly. */
 const estimateTokens = (text: string) => Math.ceil(text.length / 3);
 
+// Fields forwarded to the provider. Any other is refused, because it could cost tokens the reservation
+// doesn't cover (`n`, a provider-run search, a paid service tier), including fields providers add later.
+const FORWARDED = new Set([
+  'model', 'messages', 'max_tokens', 'max_completion_tokens', 'stream', 'stream_options', 'n',
+  'temperature', 'top_p', 'stop', 'seed', 'presence_penalty', 'frequency_penalty', 'logit_bias', 'logprobs', 'top_logprobs',
+  'tools', 'tool_choice', 'parallel_tool_calls', 'response_format', 'reasoning_effort', 'user',
+]);
+
+/** Null and an empty list ask for nothing, so they are dropped rather than refused. */
+const isUnset = (v: unknown) => v === undefined || v === null || (Array.isArray(v) && v.length === 0);
+
+function forwardedFields(body: Record<string, unknown>): Record<string, unknown> {
+  const out = Object.fromEntries(Object.entries(body).filter(([, v]) => !isUnset(v)));
+  const unknown = Object.keys(out).find((k) => !FORWARDED.has(k));
+  if (unknown) throw new HttpError(400, 'unsupported_field', `The field "${unknown}" is not supported`);
+  if (out.n !== undefined && out.n !== 1) throw new HttpError(400, 'unsupported_field', '`n` must be 1');
+  if (out.max_tokens !== undefined && out.max_completion_tokens !== undefined) {
+    throw new HttpError(400, 'invalid_request', 'Send `max_tokens` or `max_completion_tokens`, not both');
+  }
+  return out;
+}
+
 export function createGateway(db: DB, config: Config, now: Clock = Date.now): Server {
   const trusted = trustedProxyList(config.trustedProxies);
   const buckets = new TokenBuckets(now);
@@ -99,8 +121,10 @@ export function createGateway(db: DB, config: Config, now: Clock = Date.now): Se
     const model = String(body.model ?? '');
     const routes = plan.models[model];
     if (!routes) throw new HttpError(404, 'model_not_available', `Model "${model}" is not available on the ${account.plan} plan`);
-    const requested = Number(body.max_tokens ?? plan.maxTokensCap);
-    if (!Number.isInteger(requested) || requested < 1) throw new HttpError(400, 'invalid_request', '`max_tokens` must be a positive integer');
+    const fields = forwardedFields(body);
+    const limitField = fields.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
+    const requested = Number(fields[limitField] ?? plan.maxTokensCap);
+    if (!Number.isInteger(requested) || requested < 1) throw new HttpError(400, 'invalid_request', `\`${limitField}\` must be a positive integer`);
     const maxTokens = Math.min(requested, plan.maxTokensCap);
 
     const idem = req.headers['idempotency-key'];
@@ -108,7 +132,9 @@ export function createGateway(db: DB, config: Config, now: Clock = Date.now): Se
     const requestId = typeof idem === 'string' ? idem : randomUUID();
     const t = now();
     const period = periodOf(t);
-    const promptEstimate = estimateTokens(JSON.stringify(body.messages));
+    const promptEstimate = estimateTokens(
+      [fields.messages, fields.tools, fields.response_format].map((v) => (v ? JSON.stringify(v) : '')).join(''),
+    );
     const ids = { accountId: account.accountId, requestId };
 
     const r = reserve(db, { ...ids, bodyHash: sha256(raw), period, reserved: promptEstimate + maxTokens, quota: plan.monthlyTokens, now: t });
@@ -121,7 +147,7 @@ export function createGateway(db: DB, config: Config, now: Clock = Date.now): Se
     }
 
     const stream = body.stream === true;
-    const upstreamBody = { ...body, max_tokens: maxTokens, ...(stream ? { stream_options: { include_usage: true } } : {}) };
+    const upstreamBody = { ...fields, [limitField]: maxTokens, ...(stream ? { stream_options: { include_usage: true } } : {}) };
     const clientGone = new AbortController();
     res.on('close', () => { if (!res.writableFinished) clientGone.abort(); });
 
@@ -162,6 +188,7 @@ export function createGateway(db: DB, config: Config, now: Clock = Date.now): Se
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', ...headers });
     const reader = result.body.getReader();
     clientGone.signal.addEventListener('abort', () => void reader.cancel().catch(() => {}), { once: true });
+    const limit = setTimeout(() => void reader.cancel().catch(() => {}), config.streamMaxMs);
     const decoder = new TextDecoder();
     let pending = '';
     let usage: { prompt_tokens: number; completion_tokens: number } | undefined;
@@ -183,7 +210,7 @@ export function createGateway(db: DB, config: Config, now: Clock = Date.now): Se
           } catch { /* not JSON: forwarded untouched */ }
         }
       }
-    } catch { /* upstream or client dropped mid-stream: bill what was produced */ }
+    } catch { /* upstream or client dropped mid-stream: bill what was produced */ } finally { clearTimeout(limit); }
     if (usage) settleWith(result.route, usage.prompt_tokens, usage.completion_tokens, 'provider', null);
     else settleWith(result.route, promptEstimate, Math.min(maxTokens, Math.ceil(contentChars / 3)), 'estimate', null);
     res.end();

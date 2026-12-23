@@ -26,6 +26,8 @@ export interface Config {
   plans: Record<string, Plan>;
   providers: Record<string, Provider>;
   upstreamTimeoutMs: number;
+  /** Longest a stream may run after its first byte. */
+  streamMaxMs: number;
   /** CIDRs whose CF-Connecting-IP header is believed (the CDN's egress ranges). */
   trustedProxies: string[];
   abuse: {
@@ -100,6 +102,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       secondary: { baseUrl: env.SECONDARY_BASE_URL ?? 'http://127.0.0.1:9102', apiKey: env.SECONDARY_API_KEY ?? '' },
     },
     upstreamTimeoutMs: Number(env.UPSTREAM_TIMEOUT_MS ?? 30_000),
+    streamMaxMs: Number(env.STREAM_MAX_MS ?? 600_000),
     trustedProxies: env.TRUSTED_PROXIES === 'cloudflare' ? CLOUDFLARE_RANGES : list(env.TRUSTED_PROXIES),
     abuse: {
       invalidKeyLimit: 10,
@@ -116,4 +119,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       meterEventName: env.STRIPE_METER_EVENT ?? 'llm_tokens',
     },
   };
+}
+
+/**
+ * Age at which a pending request can no longer be running: every route timed out in turn, then a
+ * stream of the maximum length, plus a minute of margin.
+ */
+export function staleAfterMs(c: Config): number {
+  const routes = Math.max(...Object.values(c.plans).flatMap((p) => Object.values(p.models).map((r) => r.length)));
+  return routes * c.upstreamTimeoutMs + c.streamMaxMs + 60_000;
 }

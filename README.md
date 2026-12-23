@@ -23,9 +23,11 @@ There is no web framework: `node:http`, `node:sqlite`, `fetch`, and the official
 | Gateway overhead, 32 concurrent clients | **5,687 req/s**; p50 **4.61 ms** vs 1.38 ms direct (**+3.23 ms**), p95 9.40 ms vs 2.94 ms (**+6.46 ms**) |
 | Gateway overhead, 1 client | p50 4.50 ms vs 1.92 ms direct (**+2.58 ms**), p95 +3.39 ms |
 | SQLite cost inside that (key lookup + reserve + settle, two write transactions, WAL file) | **~49 µs per request** |
-| Tests | **34 passed** (Vitest, about 1 s, no Docker, no network), on Node 22 and 24 in CI |
+| Tests | **44 passed** (Vitest, about 1 s, no Docker, no network), on Node 22 and 24 in CI |
 
 Benchmark conditions: Apple M3 Pro (11 cores, 18 GB), macOS 26.6, Node 24.18.1. The fake provider, the gateway and the load generator run as three separate processes on loopback; requests are non-streaming with a 19-character prompt and `max_tokens: 16`, after a 2,000-request warm-up. The fake provider answers instantly, so these numbers are the gateway's own cost; real providers take hundreds of milliseconds, which dwarfs it. Most of the added latency is the second HTTP hop (the gateway's `fetch` to the provider) and JSON handling, not SQLite.
+
+The table is from the first release. A rerun on 2026-12-23, after the request-field and crash fixes below, gave 5,412 req/s and +3.32 ms p50 at 32 clients, with the same exact totals.
 
 The first version computed the quota with `SUM(total_tokens)` over the month's rows. The same benchmark measured **269 req/s and +115 ms p50**, getting slower as rows piled up. Replacing it with a running-totals table updated in the same transaction, and caching prepared statements, brought it to the numbers above.
 
@@ -63,6 +65,7 @@ See `.env.example` for every setting. Any OpenAI SDK works by setting its base U
 
 | Status | When |
 |---|---|
+| `400` | Invalid JSON or settings, or a field the gateway doesn't forward (the message names it) |
 | `401` | Missing, unknown or revoked key |
 | `402` | The request would take the account over its monthly quota. `Retry-After` is the seconds until the next month (UTC) |
 | `404` | The model is not in this account's plan |
@@ -97,7 +100,11 @@ flowchart TD
 
 ## Design notes
 
-**Reserve, then settle.** A plain "check usage, call the model, add usage" lets ten parallel requests all pass the check and overshoot the quota together. Here every request first reserves an upper bound (`ceil(prompt characters / 3) + max_tokens`, with `max_tokens` clamped to the plan's cap), in a `BEGIN IMMEDIATE` transaction that also checks `used + reserved + this ≤ quota`. When the provider answers, the row is settled to the provider's exact `usage` and the hold is released. Failed requests release their hold and bill nothing.
+**Reserve, then settle.** A plain "check usage, call the model, add usage" lets ten parallel requests all pass the check and overshoot the quota together. Here every request first reserves an upper bound (`ceil(characters of messages, tools and response format / 3) + max_tokens`, with `max_tokens` or `max_completion_tokens` clamped to the plan's cap), in a `BEGIN IMMEDIATE` transaction that also checks `used + reserved + this ≤ quota`. When the provider answers, the row is settled to the provider's exact `usage` and the hold is released. Failed requests release their hold and bill nothing.
+
+**Only known fields are forwarded.** The reservation is only an upper bound if nothing else in the request can add tokens. The first version passed unknown fields straight through, so `n: 5` or a large `max_completion_tokens` got past the cap: one request on the 50,000-token free plan was metered at 60,005. The gateway now keeps a list of fields it forwards and answers any other with a `400` that names it, including fields providers add later. A field set to `null` or `[]` asks for nothing and is dropped.
+
+**A crash doesn't keep tokens.** If the process dies between reserve and settle, the hold would otherwise stay all month and every retry of that request would get `409`. Streams end after `STREAM_MAX_MS` (10 minutes by default), so every request has a maximum lifetime. At startup and once a minute, pending requests older than that lifetime are marked failed and their hold is released. Nothing is billed for them, although the provider may have charged for the work.
 
 **Exact counts.** Tokens come from the provider's `usage` object. For streams the gateway asks for `stream_options.include_usage` and reads the final usage chunk while passing every byte through unchanged. If a provider sends no usage, or the stream breaks, the row is marked `usage_source = 'estimate'` instead of pretending.
 
@@ -135,6 +142,8 @@ Streams pass through Cloudflare's proxy, which closes a connection that sends no
 - **No real model provider was used.** Every test and benchmark runs against a local fake OpenAI-compatible server. Tokens are only as exact as the provider's `usage` field.
 - **Limiter state is per process.** Token buckets, concurrency counts and abuse strikes live in memory, so they reset on restart and don't add up across instances. Several instances would need Redis or a Durable Object per key. Metering and quotas are in SQLite and are safe across processes on one host (`BEGIN IMMEDIATE`), but not across hosts; that needs Postgres.
 - **The quota reservation is an estimate for the prompt.** A prompt that tokenizes worse than 3 characters per token can push usage past the quota by the difference. What is billed is always the provider's count.
+- **Images are not estimated.** An image sent as a URL costs tokens the reservation can't see, so it can push usage past the quota the same way.
+- **A stream cut off at `STREAM_MAX_MS` just ends**, without the final `[DONE]`; it is billed by estimate.
 - **Quota periods are calendar months (UTC)**, not the Stripe billing period, and one subscription per account decides the plan.
 - **Not built:** App Store / Google Play purchase verification, email or webhook delivery of usage alerts (they are stored and logged as JSON), key rotation and revocation endpoints (the column exists), an admin API, and a per-model price table (all tokens weigh the same).
 - `synchronous = NORMAL` in WAL mode survives a process crash but a power loss can lose the last few commits, so a handful of requests could go unmetered.
@@ -142,15 +151,15 @@ Streams pass through Cloudflare's proxy, which closes a connection that sends no
 ## Development
 
 ```bash
-npm test            # 34 Vitest tests: fake providers on loopback, in-memory SQLite
+npm test            # 44 Vitest tests: fake providers on loopback, in-memory SQLite
 npm run typecheck
 npm run bench       # build, then the overhead benchmark (args: requests concurrency)
 ```
 
 | Test file | Covers |
 |---|---|
-| `test/metering.test.ts` | Exact totals for 1 and 200 parallel requests, idempotent retries and replay, key reuse with a different body, no billing on failure, streamed usage, quota cutoff with alerts, quota under concurrency |
-| `test/routing.test.ts` | Fallback on 500, 429 and timeout, 502 vs 504, 400 passed through without fallback, streamed fallback, per-plan models, `max_tokens` clamping |
+| `test/metering.test.ts` | Exact totals for 1 and 200 parallel requests, idempotent retries and replay, key reuse with a different body, no billing on failure, streamed usage, quota cutoff with alerts, quota under concurrency, releasing the hold of a crashed request, the stream time limit |
+| `test/routing.test.ts` | Fallback on 500, 429 and timeout, 502 vs 504, 400 passed through without fallback, streamed fallback, per-plan models, `max_tokens` and `max_completion_tokens` clamping, refused fields, tools counted in the reservation |
 | `test/limits.test.ts` | Token bucket and strike counter with a fake clock, `CF-Connecting-IP` trust, 401, 429 rate limit and concurrency cap, invalid-key IP block, burst key block |
 | `test/billing.test.ts` | Signature checks (wrong secret, tampered body, missing header, stale timestamp), plan upgrade unlocking models, duplicate events, out-of-order events, cancel vs same-second update, `past_due`, account linking via metadata, meter events sent once each |
 

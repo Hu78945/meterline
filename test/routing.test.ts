@@ -59,4 +59,42 @@ describe('model routing and fallback', () => {
     expect((await h.chat(key, { max_tokens: 100_000 })).status).toBe(200);
     expect((await h.chat(key, { max_tokens: 0 })).status).toBe(400);
   });
+
+  it('clamps max_completion_tokens too, under the name the client used', async () => {
+    const { key } = h.newKey('free');
+    expect((await h.chat(key, { max_tokens: undefined, max_completion_tokens: 100_000 })).status).toBe(200);
+    expect(h.primary.lastBody).toMatchObject({ max_completion_tokens: 512 });
+    expect(h.primary.lastBody).not.toHaveProperty('max_tokens');
+    expect((await h.chat(key, { max_tokens: 16, max_completion_tokens: 100_000 })).status).toBe(400);
+    expect(h.primary.calls).toBe(1);
+  });
+
+  it.each([
+    { n: 5 },
+    { web_search_options: {} },
+    { service_tier: 'priority' },
+    { some_future_field: true },
+  ])('refuses %j before calling a provider, and holds no tokens', async (extra) => {
+    const { key, accountId } = h.newKey('free');
+    const res = await h.chat(key, extra);
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.message).toContain(Object.keys(extra)[0]);
+    expect(h.primary.calls).toBe(0);
+    expect(provider(accountId)).toBeUndefined();
+  });
+
+  it('accepts n: 1, unset fields sent as null or [], and the usual OpenAI settings', async () => {
+    const { key } = h.newKey('free');
+    const res = await h.chat(key, { n: 1, functions: [], web_search_options: null, temperature: 0.2, tools: [], user: 'u1' });
+    expect(res.status).toBe(200);
+    expect(h.primary.lastBody).toMatchObject({ temperature: 0.2, user: 'u1' });
+  });
+
+  it('counts tool definitions in the tokens it holds', async () => {
+    h.config.plans.free!.monthlyTokens = 200;
+    const { key } = h.newKey('free');
+    const tools = [{ type: 'function', function: { name: 'f', description: 'x'.repeat(900) } }];
+    expect((await h.chat(key)).status).toBe(200);
+    expect((await h.chat(key, { tools })).status).toBe(402);
+  });
 });

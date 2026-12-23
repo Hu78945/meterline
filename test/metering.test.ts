@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { periodOf, usedTokens } from '../src/db.js';
+import { committedTokens, periodOf, sha256, usedTokens } from '../src/db.js';
+import { staleAfterMs } from '../src/config.js';
+import { releaseStale, reserve } from '../src/metering.js';
 import { harness, type Harness } from './helpers.js';
 
 let h: Harness;
@@ -85,6 +87,48 @@ describe('metering', () => {
     expect(text).toContain('"content":"hi f"');
     expect(text).toContain('data: [DONE]');
     expect(rows(accountId)).toEqual([{ status: 'done', total: 12, source: 'provider' }]);
+  });
+});
+
+describe('requests that never finish', () => {
+  beforeEach(async () => { h = await harness((c) => { c.streamMaxMs = 200; }); });
+
+  it('releases the hold of a request whose process died, and lets the same request id retry', async () => {
+    const { key, accountId } = h.newKey();
+    const now = Date.now();
+    const period = periodOf(now);
+    // What a crash between reserve and settle leaves behind, for the body h.chat() sends.
+    const bodyHash = sha256(JSON.stringify({ model: 'chat-small', messages: [{ role: 'user', content: 'hello' }], max_tokens: 16 }));
+    reserve(h.db, { accountId, requestId: 'r1', bodyHash, period, reserved: 600, quota: 50_000, now });
+    expect(committedTokens(h.db, accountId, period)).toBe(600);
+
+    const stale = staleAfterMs(h.config);
+    expect(releaseStale(h.db, now, stale)).toBe(0); // may still be running: left alone
+    expect(committedTokens(h.db, accountId, period)).toBe(600);
+    expect(releaseStale(h.db, now + stale + 1, stale)).toBe(1);
+    expect(committedTokens(h.db, accountId, period)).toBe(0);
+    expect(releaseStale(h.db, now + stale + 1, stale)).toBe(0); // the hold is given back once
+
+    expect((await h.chat(key, {}, { 'idempotency-key': 'r1' })).status).toBe(200);
+    expect(usedTokens(h.db, accountId, period)).toBe(12);
+  });
+
+  it('leaves finished requests alone', async () => {
+    const { key, accountId } = h.newKey();
+    await h.chat(key);
+    expect(releaseStale(h.db, Date.now() + 1e9, staleAfterMs(h.config))).toBe(0);
+    expect(rows(accountId)).toEqual([{ status: 'done', total: 12, source: 'provider' }]);
+  });
+
+  it('ends a stream at the time limit and bills what it produced, so no live request can look stale', async () => {
+    const { key, accountId } = h.newKey();
+    h.primary.mode = 'hangMidStream';
+    const res = await h.chat(key, { stream: true });
+    expect(await res.text()).toContain('"content":"hi f"');
+    const [row] = rows(accountId);
+    expect(row).toMatchObject({ status: 'done', source: 'estimate' });
+    expect(row!.total).toBeGreaterThan(0);
+    expect(committedTokens(h.db, accountId, periodOf(Date.now()))).toBe(row!.total);
   });
 });
 

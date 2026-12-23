@@ -77,6 +77,19 @@ export function fail(db: DB, accountId: string, requestId: string): void {
   });
 }
 
+/**
+ * Release the holds of requests that can't be running any more: the process died between reserve and
+ * settle. Nothing is billed, and the same request id may be retried. Returns how many were released.
+ */
+export function releaseStale(db: DB, now: number, staleAfter: number): number {
+  return tx(db, () => {
+    const rows = q(db, `UPDATE usage SET status = 'failed' WHERE reported_at IS NULL AND status = 'pending' AND created_at < ? RETURNING account_id AS accountId, period, reserved`)
+      .all(now - staleAfter) as { accountId: string; period: string; reserved: number }[];
+    for (const r of rows) addTotals(db, r.accountId, r.period, 0, -r.reserved);
+    return rows.length;
+  });
+}
+
 /** One alert per account, period and threshold; the primary key makes a repeat a no-op. */
 function recordAlert(db: DB, accountId: string, period: string, threshold: number, used: number, quota: number, now: number) {
   const r = q(db, 'INSERT OR IGNORE INTO usage_alerts (account_id, period, threshold, used, quota, created_at) VALUES (?, ?, ?, ?, ?, ?)')
